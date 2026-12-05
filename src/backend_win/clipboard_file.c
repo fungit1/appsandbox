@@ -87,7 +87,13 @@ BOOL clip_file_writer_open(ClipFileWriter *file, const wchar_t *path, UINT64 siz
     if (file->unbuffered) flags |= FILE_FLAG_NO_BUFFERING;
     file->buffer = VirtualAlloc(NULL, CLIP_FILE_BUFFER_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!file->buffer) return FALSE;
-    file->handle = CreateFileW(path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, NULL, CREATE_ALWAYS, flags, NULL);
+    /* FILE_SHARE_READ lets the pasting IStream open an independent read handle
+       on this staging file while the wire is still writing it.  The reader uses
+       explicit offsets, so it cannot disturb this writer's file pointer.  The
+       staging root itself is private (asb_clipboard_temp_*), so this does not
+       expose the file to other users. */
+    file->handle = CreateFileW(path, GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ, NULL, CREATE_ALWAYS, flags, NULL);
     if (file->handle == INVALID_HANDLE_VALUE) goto fail;
     wcscpy_s(file->path, MAX_PATH, path);
     if (file->unbuffered) {
