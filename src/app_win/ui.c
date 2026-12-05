@@ -5,9 +5,12 @@
  * tray icon. All VM orchestration is in asb_core.c (the core library).
  */
 
+#include <winsock2.h>
+#include "file_transfer.h"
 #include "ui.h"
 #include "asb_core.h"
 #include "asb_events.h"
+#include "agent_version.h"
 #include "api_contract.h"
 #include "api_json.h"
 #include "headless.h"
@@ -334,6 +337,11 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"starting", v->starting);
     jb_bool(jb, L"shuttingDown", v->shutdown_requested);
     jb_bool(jb, L"agentOnline", v->agent_online);
+    char version[ASB_AGENT_VERSION_TEXT_SIZE];
+    wchar_t version_w[ASB_AGENT_VERSION_TEXT_SIZE];
+    asb_agent_version_format((uint32_t)v->agent_version, version);
+    swprintf_s(version_w, ARRAYSIZE(version_w), L"%S", version);
+    jb_string(jb, L"agentVersion", version_w);
     jb_string(jb, L"diskResizeAgentError", v->disk_resize_supported ? L"" : L"" ASB_DISK_GROW_AGENT_ERROR);
     jb_int(jb, L"ramMb", (int)v->ram_mb);
     jb_int(jb, L"hddGb", (int)v->hdd_gb);
@@ -634,6 +642,20 @@ static void send_vm_edit_result(const wchar_t *json, const wchar_t *error)
     jb_string(&jb, L"type", L"vmEditResult");
     jb_int(&jb, L"requestId", request_id);
     jb_string(&jb, L"error", error ? error : L"");
+    jb_object_end(&jb);
+    webview2_post(reply);
+}
+
+static void send_force_stop_check(const VmInstance *vm, BOOL transfers_pending)
+{
+    wchar_t reply[256], id[ASB_TEMPLATE_ID_TEXT_SIZE];
+    JsonBuilder jb;
+    asb_resource_id_format_w(vm->unique_id,vm->is_template,id);
+    jb_init(&jb,reply,ARRAYSIZE(reply));
+    jb_object_begin(&jb);
+    jb_string(&jb,L"type",L"forceStopCheck");
+    jb_string(&jb,L"vmId",id);
+    jb_bool(&jb,L"transfersPending",transfers_pending);
     jb_object_end(&jb);
     webview2_post(reply);
 }
@@ -950,6 +972,24 @@ static LRESULT CALLBACK tray_menu_hook_proc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
+static BOOL confirm_transfer_shutdown(HWND hwnd, AsbVmId id)
+{
+    if (!asb_file_pending(id)) return TRUE;
+    TASKDIALOG_BUTTON buttons[]={{IDOK,L"Force Stop"},{IDCANCEL,L"Cancel"}};
+    TASKDIALOGCONFIG tdc={0};
+    tdc.cbSize=sizeof(tdc);
+    tdc.hwndParent=hwnd;
+    tdc.pszWindowTitle=L"App Sandbox";
+    tdc.pszMainIcon=TD_WARNING_ICON;
+    tdc.pszMainInstruction=L"File transfers are in progress";
+    tdc.pszContent=L"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
+    tdc.cButtons=ARRAYSIZE(buttons);
+    tdc.pButtons=buttons;
+    tdc.nDefaultButton=IDCANCEL;
+    int button=0;
+    return SUCCEEDED(TaskDialogIndirect(&tdc,&button,NULL,NULL)) && button==IDOK;
+}
+
 static void tray_show_menu(HWND hwnd)
 {
     HMENU menu = CreatePopupMenu();
@@ -1003,6 +1043,10 @@ static void tray_show_menu(HWND hwnd)
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
         int vi = vm ? asb_vm_index((AsbVm)vm) : -1;
         if (vi < 0) return;
+        if (!confirm_transfer_shutdown(hwnd,vm->unique_id)) return;
+        vm=asb_find_vm_by_id(vm_ids[slot]);
+        vi=vm?asb_vm_index((AsbVm)vm):-1;
+        if (vi<0) return;
         reconcile_displays();
         safe_destroy_rdp(vi);
         safe_destroy_idd(vi);
@@ -1212,6 +1256,16 @@ static void handle_webview2_message(const wchar_t *json)
     } else if (wcscmp(action, L"stopVm") == 0) {
         int idx;
         if (json_vm_index(json, &idx)) {
+            VmInstance *vm=asb_vm_instance(asb_vm_get(idx));
+            BOOL check_only=FALSE,confirmed=FALSE;
+            if (!vm) return;
+            json_get_bool(json,L"checkOnly",&check_only);
+            json_get_bool(json,L"fileTransfersConfirmed",&confirmed);
+            BOOL pending=asb_file_pending(vm->unique_id);
+            if (check_only || (pending && !confirmed)) {
+                send_force_stop_check(vm,pending);
+                return;
+            }
             safe_destroy_rdp(idx);
             safe_destroy_idd(idx);
             asb_vm_stop(asb_vm_get(idx));
@@ -1356,7 +1410,6 @@ static void handle_webview2_message(const wchar_t *json)
                     }
                 }
                 if (FAILED(hr) && !error) error = L"VM configuration could not be updated.";
-                if (SUCCEEDED(hr) && !disk_edit) asb_save();
             }
         }
         send_vm_list();
@@ -1859,6 +1912,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
     {
         int i;
+        asb_file_forget(0);
         asb_api_stop();
         asb_events_unsubscribe(g_core_subscription);
         g_core_subscription = 0;

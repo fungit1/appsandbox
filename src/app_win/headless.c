@@ -21,8 +21,10 @@
 #include "webview2_bridge.h"   /* json_get_string/int/bool for request bodies */
 #include "prereq.h"            /* prereq_check_all -> VirtualMachinePlatform check */
 #include "vm_display_idd.h"    /* IDD display window, opened on demand via the API */
+#include "agent_version.h"
 #include "headless_vm.h"
 #include "headless_ssh.h"
+#include "file_transfer.h"
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <string.h>
@@ -272,6 +274,8 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
 {
     wchar_t disk_directory[MAX_PATH];
     char id[ASB_VM_ID_TEXT_SIZE];
+    char version[ASB_AGENT_VERSION_TEXT_SIZE];
+    asb_agent_version_format((uint32_t)v->agent_version, version);
     asb_vm_id_format(v->unique_id, id);
     pos += sprintf_s(out + pos, cap - pos, "{\"id\":\"%s\",\"name\":", id);
     pos  = append_wstr(out, cap, pos, v->name);
@@ -301,7 +305,9 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos = append_wstr(out, cap, pos, v->gpu_name);
     pos += sprintf_s(out + pos, cap - pos, ",\"netAdapter\":");
     pos = append_wstr(out, cap, pos, v->net_adapter);
-    pos += sprintf_s(out + pos, cap - pos, ",\"diskResizeSupported\":%s}", v->disk_resize_supported ? "true" : "false");
+    pos += sprintf_s(out + pos, cap - pos, ",\"diskResizeSupported\":%s,\"fileTransferSupported\":%s,\"agentVersion\":\"%s\"}",
+        v->disk_resize_supported ? "true" : "false", asb_file_supported(v->unique_id) ? "true" : "false",
+        version[0] ? version : "unknown");
     return pos;
 }
 
@@ -981,6 +987,15 @@ static DWORD png(const AsbCapture *capture,char **encoded)
 static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *operation,const wchar_t *body,HeadlessResult *result)
 {
     *result=(HeadlessResult){200,NULL};
+    if (!wcsncmp(operation,L"file_",5)) {
+        char *json=NULL;DWORD error=asb_file_execute_json(target,operation,body,target->transfer_id,&json);
+        if (error) { result->status=(USHORT)asb_file_http_status(error);result->json=asb_api_error_json(asb_file_http_error_code(error),asb_file_error(error)); }
+        else {
+            result->status=!wcscmp(operation,L"file_transfer_start") || !wcscmp(operation,L"file_transfer_batch")?202:200;
+            result->json=json?_strdup(json):NULL;if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);
+        }
+        asb_file_free(json);return;
+    }
     ApiJson json;ApiJsonToken *tokens=calloc(4096,sizeof(*tokens));
     Action actions[128]={0};int count=0,timeout=5000;
     AsbInputStatus context={0},status={0};
@@ -1084,7 +1099,8 @@ static DWORD WINAPI headless_http_thread(void *context)
 
 static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *operation,UINT64 session_id)
 {
-    if ((!vm->running || vm->shutdown_requested) && wcscmp(operation,L"input_status")) {
+    if ((!vm->running || vm->shutdown_requested) && wcscmp(operation,L"input_status") &&
+        wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel")) {
         send_err(request->RequestId,409,"Conflict","not_running","VM is not running.");return;
     }
     AutomationCall *call=calloc(1,sizeof(*call));
@@ -1099,6 +1115,7 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     wcscpy_s(call->target.user,ARRAYSIZE(call->target.user),vm->admin_user);
     call->target.ssh_port=vm->ssh_port;
     call->target.ssh_session=session_id;
+    call->target.transfer_id=session_id;
     call->request=request->RequestId;call->operation=operation;
     EnterCriticalSection(&g_ev_cs);
     if (g_headless_count>=8) {
@@ -1674,20 +1691,12 @@ static int handle_request(PHTTP_REQUEST req)
                         return 0;
                     }
                 }
-                if (api_json_get_int(body, L"ramMb", &iv)) {
+                if (api_json_get_int(body, L"ramMb", &iv))
                     hr = asb_vm_set_ram(vm, (DWORD)iv);
-                }
-                if (api_json_get_int(body, L"cpuCores", &iv)) {
+                if (SUCCEEDED(hr) && api_json_get_int(body, L"cpuCores", &iv))
                     hr = asb_vm_set_cpu(vm, (DWORD)iv);
-                }
-                if (has_gpu) {
+                if (SUCCEEDED(hr) && has_gpu)
                     hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
-                    if (FAILED(hr)) {
-                        send_hr(req->RequestId, "editVm", nu, vm_id, hr);
-                        return 0;
-                    }
-                }
-                if (!hdd_gb) asb_save();
                 if (SUCCEEDED(hr)) {
                     append_vm_json(buf, sizeof(buf), 0, inst);
                     send_json(req->RequestId, 200, "OK", buf);
@@ -2385,6 +2394,7 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
 
     if (!asb_api_start(hInst, NULL)) { asb_cleanup(); return 1; }
     WaitForSingleObject(g_server_thread, INFINITE);
+    asb_file_forget(0);
     asb_api_stop();
 
     asb_cleanup();

@@ -10,6 +10,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 QEMU_BIN="$HERE/qemu-build/qemu/bin/qemu-system-aarch64-ivshmem"   # build-qemu.sh output (in-repo)
+WORKER="$HERE/qemu-build/qemu/bin/vmnet-io"
 FW_DIR="$HERE/firmware"                                   # vendored gzipped EDK2 firmware (in-repo)
 DIST="$HERE/dist"
 REVISION="$(plutil -extract revision raw -o - "$HERE/source-version.json")"
@@ -26,6 +27,10 @@ for dependency in glib gettext pcre2; do
 done
 
 [ -x "$QEMU_BIN" ] || { echo "ERROR: build the fork qemu first (./build-qemu.sh)"; exit 1; }
+[ -x "$WORKER" ] || { echo "ERROR: build vmnet-io first (./build-qemu.sh)"; exit 1; }
+if otool -L "$WORKER" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/Library/)' ; then
+  echo "ERROR: network worker has non-system dependencies" >&2; exit 1
+fi
 for f in edk2-aarch64-code.fd.gz edk2-arm-vars.fd.gz; do
   [ -f "$FW_DIR/$f" ] || { echo "ERROR: missing vendored firmware $FW_DIR/$f"; exit 1; }
 done
@@ -74,6 +79,8 @@ done
 # The qemu binary MUST carry com.apple.security.hypervisor or HVF (hv_vm_create) is denied.
 codesign --force --sign - "$DIST"/lib/*.dylib
 codesign --force --sign - --entitlements "$HERE/qemu.entitlements" "$DIST/bin/qemu-system-aarch64"
+cp "$WORKER" "$DIST/bin/vmnet-io"
+codesign --force --sign - "$DIST/bin/vmnet-io"
 
 # Firmware: copy the in-repo gzipped EDK2 blobs into dist (decompressed at VM-create by the app).
 cp "$FW_DIR/edk2-aarch64-code.fd.gz" "$DIST/share/qemu/edk2-aarch64-code.fd.gz"
@@ -92,6 +99,7 @@ Licenses + notices: ../LICENSES/ ; written offer: ../WRITTEN_OFFER.txt
 $QEMU_V
   GPL-2.0   source: https://github.com/jamesstringer90/asb-qemu/tree/$REVISION
   branch: $BRANCH; upstream: $UPSTREAM; four ivshmem changes retained
+vmnet-io  GPL-2.0-or-later   source: same QEMU revision above (libvhost-user)
 glib     $GLIB_V   LGPL-2.1   source: glib-2.90.1.tar.xz + glib-2.90.1-homebrew-hardcoded-paths.diff
 gettext  $GETTEXT_V   LGPL-2.1   source: gettext-1.0.tar.gz  (libintl runtime only; not the GPL tools)
 pcre2    $PCRE2_V  BSD        notice only (LICENSES/pcre2-LICENCE.txt)
